@@ -593,13 +593,153 @@ fn apply_schema_mode_with_config(
     }
 }
 
+/// A single prepared partition sub-batch ready for Iceberg Parquet writing or `dry_run` logging.
+#[derive(Debug)]
+pub struct PreparedIcebergBatch {
+    /// Iceberg partition key for partitioned live tables; `None` for unpartitioned live tables or `dry_run`.
+    pub partition_key: Option<iceberg::spec::PartitionKey>,
+    /// Human-readable partition path for logging (`key.to_path()` for partitioned live tables,
+    /// empty string for unpartitioned live tables, or ISO-8601 path for `dry_run`).
+    pub partition_path: String,
+    /// Sorted Arrow `RecordBatch` containing rows belonging to this partition.
+    pub batch: RecordBatch,
+}
+
+/// Splits `batch` according to an Iceberg table's [`iceberg::spec::PartitionSpec`] by resolving
+/// partition source columns by name and applying Iceberg's vectorized Arrow transforms.
+///
+/// Unpartitioned specs return the batch untouched with `partition_key: None`.
+/// For partitioned specs, nullable source columns allow null values (mapped to Iceberg's null
+/// partition entry), whereas required source columns reject nulls with [`PipelineError::Internal`].
+///
+/// # Errors
+///
+/// Returns [`PipelineError::Internal`] if a partition source column is missing from the table
+/// schema or batch, if a required partition column contains nulls, or if transform evaluation
+/// fails. Returns [`PipelineError::Arrow`] if slicing columns fails.
+pub fn partition_batch_for_table(
+    batch: &RecordBatch,
+    table_schema: iceberg::spec::SchemaRef,
+    partition_spec: &iceberg::spec::PartitionSpec,
+) -> Result<Vec<PreparedIcebergBatch>, PipelineError> {
+    if batch.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    if partition_spec.is_unpartitioned() {
+        return Ok(vec![PreparedIcebergBatch {
+            partition_key: None,
+            partition_path: String::new(),
+            batch: batch.clone(),
+        }]);
+    }
+
+    let partition_type = partition_spec
+        .partition_type(&table_schema)
+        .map_err(|e| PipelineError::Internal(format!("Invalid Iceberg partition spec: {e}")))?;
+    let partition_arrow_type =
+        iceberg::arrow::type_to_arrow_type(&iceberg::spec::Type::Struct(partition_type.clone()))
+            .map_err(|e| {
+                PipelineError::Internal(format!("Failed to convert partition type to Arrow: {e}"))
+            })?;
+    let arrow::datatypes::DataType::Struct(expected_struct_fields) = partition_arrow_type else {
+        return Err(PipelineError::Internal(
+            "Expected Iceberg partition type to map to Arrow Struct".to_string(),
+        ));
+    };
+
+    let mut transformed_arrays = Vec::with_capacity(partition_spec.fields().len());
+    for pf in partition_spec.fields() {
+        let source_field = table_schema.field_by_id(pf.source_id).ok_or_else(|| {
+            PipelineError::Internal(format!(
+                "Partition source field id {} not found in Iceberg table schema",
+                pf.source_id
+            ))
+        })?;
+        let col = batch.column_by_name(&source_field.name).ok_or_else(|| {
+            PipelineError::Internal(format!(
+                "Partition source column '{}' missing from batch",
+                source_field.name
+            ))
+        })?;
+        if source_field.required && col.null_count() > 0 {
+            return Err(PipelineError::Internal(format!(
+                "Null value in required partition column '{}'",
+                source_field.name
+            )));
+        }
+        let transform_fn = iceberg::transform::create_transform_function(&pf.transform)
+            .map_err(|e| PipelineError::Internal(format!("Unsupported partition transform: {e}")))?;
+        let transformed = transform_fn
+            .transform(col.clone())
+            .map_err(|e| PipelineError::Internal(format!("Partition transform failed: {e}")))?;
+        transformed_arrays.push(transformed);
+    }
+
+    let struct_array =
+        arrow::array::StructArray::try_new(expected_struct_fields, transformed_arrays, None)
+            .map_err(PipelineError::Arrow)?;
+    let struct_array_ref: arrow::array::ArrayRef = Arc::new(struct_array);
+    let partition_literals =
+        iceberg::arrow::arrow_struct_to_literal(&struct_array_ref, &partition_type).map_err(
+            |e| PipelineError::Internal(format!("Failed to decode partition literals: {e}")),
+        )?;
+
+    let mut group_indices: HashMap<iceberg::spec::Struct, usize> = HashMap::new();
+    let mut groups: Vec<(iceberg::spec::Struct, Vec<u32>)> = Vec::new();
+    for (row_idx, lit) in partition_literals.into_iter().enumerate() {
+        let Some(iceberg::spec::Literal::Struct(struct_val)) = lit else {
+            return Err(PipelineError::Internal(
+                "Computed partition value is not a struct literal".to_string(),
+            ));
+        };
+        let idx = u32::try_from(row_idx).map_err(|e| PipelineError::Internal(e.to_string()))?;
+        if let Some(&group_pos) = group_indices.get(&struct_val) {
+            groups[group_pos].1.push(idx);
+        } else {
+            let group_pos = groups.len();
+            group_indices.insert(struct_val.clone(), group_pos);
+            groups.push((struct_val, vec![idx]));
+        }
+    }
+
+    let mut result = Vec::with_capacity(groups.len());
+    for (struct_val, indices) in groups {
+        let indices_array = arrow::array::UInt32Array::from(indices);
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|c| arrow::compute::take(c.as_ref(), &indices_array, None))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PipelineError::Arrow)?;
+        let sub_batch =
+            RecordBatch::try_new(batch.schema(), columns).map_err(PipelineError::Arrow)?;
+        let key = iceberg::spec::PartitionKey::new(
+            partition_spec.clone(),
+            table_schema.clone(),
+            struct_val,
+        );
+        let partition_path = key.to_path();
+        result.push(PreparedIcebergBatch {
+            partition_key: Some(key),
+            partition_path,
+            batch: sub_batch,
+        });
+    }
+
+    Ok(result)
+}
+
 /// Applies [`SchemaMode`] validation/casting, signal-specific sorting via [`BatchSorter`],
-/// and timestamp partitioning inside a [`Lease::prepare`] blocking closure.
+/// and partitioning inside a [`Lease::prepare`] blocking closure.
+///
+/// For live Iceberg tables (`table.is_some()`), partitions using the table's
+/// `default_partition_spec()`. For `dry_run` (`table.is_none()`), falls back to
+/// [`partition_batch`] with the configured [`PartitionGranularity`].
 ///
 /// # Errors
 ///
 /// Returns [`PipelineError`] if schema validation fails, a required sort column is missing,
-/// or timestamp partitioning encounters an invalid/missing timestamp column.
+/// or partitioning encounters a missing/invalid partition column.
 pub fn prepare_iceberg_batches(
     batch: RecordBatch,
     signal: SignalKind,
@@ -608,13 +748,29 @@ pub fn prepare_iceberg_batches(
     table: Option<&iceberg::table::Table>,
     sorter: &BatchSorter,
     granularity: PartitionGranularity,
-) -> Result<Vec<(String, RecordBatch)>, PipelineError> {
+) -> Result<Vec<PreparedIcebergBatch>, PipelineError> {
     if batch.num_rows() == 0 {
         return Ok(Vec::new());
     }
     let final_batch = apply_schema_mode_with_config(batch, schema_mode, log_dropped_fields, table)?;
     let sorted_batch = sorter.sort(&final_batch, signal)?;
-    partition_batch(&sorted_batch, "timestamp", granularity)
+    if let Some(table) = table {
+        partition_batch_for_table(
+            &sorted_batch,
+            table.current_schema_ref(),
+            table.metadata().default_partition_spec().as_ref(),
+        )
+    } else {
+        let partitions = partition_batch(&sorted_batch, "timestamp", granularity)?;
+        Ok(partitions
+            .into_iter()
+            .map(|(partition_path, sub_batch)| PreparedIcebergBatch {
+                partition_key: None,
+                partition_path,
+                batch: sub_batch,
+            })
+            .collect())
+    }
 }
 
 /// Computes partition paths according to ISO-8601 derived timestamp rules.
@@ -858,15 +1014,15 @@ impl IcebergSink {
 
         if let Some(ref table) = loaded_table {
             let mut all_data_files = Vec::new();
-            for (path, sub_batch) in sub_batches {
+            for prepared in sub_batches {
                 info!(
                     "Writing sorted {} batch (rows: {}) to Iceberg partition: {}{}",
                     signal.as_str(),
-                    sub_batch.num_rows(),
+                    prepared.batch.num_rows(),
                     self.config.warehouse,
-                    path
+                    prepared.partition_path
                 );
-                match write_batch_to_table(table, sub_batch).await {
+                match write_batch_to_table(table, prepared.batch).await {
                     Ok(data_files) => all_data_files.extend(data_files),
                     Err(err) => {
                         let class = classify_iceberg_error(&err);
@@ -958,11 +1114,11 @@ impl IcebergSink {
                 }
             }
         } else {
-            for (path, sub_batch) in sub_batches {
+            for prepared in sub_batches {
                 info!(
                     "Simulating partition batch write (rows: {}) for partition: {}",
-                    sub_batch.num_rows(),
-                    path
+                    prepared.batch.num_rows(),
+                    prepared.partition_path
                 );
             }
             info!(
@@ -2114,7 +2270,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(sub_batches.len(), 2);
-        let total_rows: usize = sub_batches.iter().map(|(_, b)| b.num_rows()).sum();
+        let total_rows: usize = sub_batches.iter().map(|p| p.batch.num_rows()).sum();
         assert_eq!(total_rows, 6);
         lease.ack().await.unwrap();
     }
@@ -2776,6 +2932,293 @@ mod tests {
         assert!(
             serde_json::from_str::<BatchingConfig>(unknown_batching).is_err(),
             "Unknown field on BatchingConfig must be rejected"
+        );
+    }
+
+    fn make_iceberg_test_schema(ts_type: iceberg::spec::PrimitiveType, ts_required: bool) -> iceberg::spec::SchemaRef {
+        use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
+
+        let ts_field = if ts_required {
+            NestedField::required(1, "timestamp", Type::Primitive(ts_type))
+        } else {
+            NestedField::optional(1, "timestamp", Type::Primitive(ts_type))
+        };
+        Arc::new(
+            IcebergSchema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    ts_field.into(),
+                    NestedField::optional(2, "severity_text", Type::Primitive(PrimitiveType::String)).into(),
+                    NestedField::optional(3, "service_name", Type::Primitive(PrimitiveType::String)).into(),
+                ])
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_unpartitioned_passthrough() {
+        let schema = make_iceberg_test_schema(iceberg::spec::PrimitiveType::TimestampNs, true);
+        let spec = iceberg::spec::PartitionSpec::builder(schema.clone())
+            .with_spec_id(0)
+            .build()
+            .unwrap();
+        let batch = make_test_logs_batch();
+        let res = partition_batch_for_table(&batch, schema, &spec).unwrap();
+        assert_eq!(res.len(), 1);
+        assert!(res[0].partition_key.is_none());
+        assert!(res[0].partition_path.is_empty());
+        assert_eq!(res[0].batch.num_rows(), batch.num_rows());
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_v2_hourly_and_daily() {
+        use iceberg::spec::{PartitionSpec, PrimitiveType, Transform};
+
+        let table_schema = make_iceberg_test_schema(PrimitiveType::Timestamp, true);
+        let hour_spec = PartitionSpec::builder(table_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+        let day_spec = PartitionSpec::builder(table_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_day", Transform::Day)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("severity_text", DataType::Utf8, true),
+            Field::new("service_name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    1_717_891_200_000_000, // 2024-06-09T00:00:00Z
+                    1_717_894_800_000_000, // 2024-06-09T01:00:00Z
+                    1_717_891_260_000_000, // 2024-06-09T00:01:00Z
+                ])),
+                Arc::new(StringArray::from(vec!["INFO", "ERROR", "WARN"])),
+                Arc::new(StringArray::from(vec!["svc-a", "svc-b", "svc-a"])),
+            ],
+        )
+        .unwrap();
+
+        let hourly = partition_batch_for_table(&batch, table_schema.clone(), &hour_spec).unwrap();
+        assert_eq!(hourly.len(), 2);
+        assert_eq!(hourly[0].partition_path, "timestamp_hour=2024-06-09-00");
+        assert_eq!(hourly[0].batch.num_rows(), 2);
+        assert!(hourly[0].partition_key.is_some());
+        assert_eq!(hourly[1].partition_path, "timestamp_hour=2024-06-09-01");
+        assert_eq!(hourly[1].batch.num_rows(), 1);
+        assert!(hourly[1].partition_key.is_some());
+
+        let daily = partition_batch_for_table(&batch, table_schema, &day_spec).unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].partition_path, "timestamp_day=2024-06-09");
+        assert_eq!(daily[0].batch.num_rows(), 3);
+        assert!(daily[0].partition_key.is_some());
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_v3_nanosecond_hourly() {
+        use iceberg::spec::{PartitionSpec, PrimitiveType, Transform};
+
+        let table_schema = make_iceberg_test_schema(PrimitiveType::TimestampNs, true);
+        let hour_spec = PartitionSpec::builder(table_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let batch = make_test_logs_batch();
+        let res = partition_batch_for_table(&batch, table_schema, &hour_spec).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].partition_path, "timestamp_hour=2024-06-09-00");
+        assert_eq!(res[0].batch.num_rows(), 2);
+        assert!(res[0].partition_key.is_some());
+        assert_eq!(res[1].partition_path, "timestamp_hour=2024-06-09-01");
+        assert_eq!(res[1].batch.num_rows(), 1);
+        assert!(res[1].partition_key.is_some());
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_reordered_and_subset_columns() {
+        use iceberg::spec::{PartitionSpec, PrimitiveType, Transform};
+
+        let table_schema = make_iceberg_test_schema(PrimitiveType::TimestampNs, true);
+        let hour_spec = PartitionSpec::builder(table_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        // Columns reversed relative to Iceberg schema and optional `severity_text` omitted.
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("service_name", DataType::Utf8, true),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(StringArray::from(vec!["svc-a", "svc-b"])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_717_891_200_000_000_000,
+                    1_717_894_800_000_000_000,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let res = partition_batch_for_table(&batch, table_schema, &hour_spec).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].partition_path, "timestamp_hour=2024-06-09-00");
+        assert_eq!(res[1].partition_path, "timestamp_hour=2024-06-09-01");
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_null_timestamps_nullable_vs_required() {
+        use iceberg::spec::{PartitionSpec, PrimitiveType, Transform};
+
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(TimestampNanosecondArray::from(vec![
+                Some(1_717_891_200_000_000_000),
+                None,
+                Some(1_717_891_260_000_000_000),
+            ]))],
+        )
+        .unwrap();
+
+        // Nullable Iceberg partition source column succeeds with __HIVE_DEFAULT_PARTITION__
+        let nullable_schema = make_iceberg_test_schema(PrimitiveType::TimestampNs, false);
+        let nullable_spec = PartitionSpec::builder(nullable_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+        let res = partition_batch_for_table(&batch, nullable_schema, &nullable_spec).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].partition_path, "timestamp_hour=2024-06-09-00");
+        assert_eq!(res[0].batch.num_rows(), 2);
+        assert!(
+            res[1]
+                .partition_path
+                .contains("__HIVE_DEFAULT_PARTITION__")
+                || res[1].partition_path == "timestamp_hour=null",
+            "Expected null partition path, got: {}",
+            res[1].partition_path
+        );
+        assert_eq!(res[1].batch.num_rows(), 1);
+
+        // Required Iceberg partition source column rejects nulls with PipelineError::Internal
+        let required_schema = make_iceberg_test_schema(PrimitiveType::TimestampNs, true);
+        let required_spec = PartitionSpec::builder(required_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = partition_batch_for_table(&batch, required_schema, &required_spec).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Internal(_)),
+            "Expected PipelineError::Internal, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_multi_column_spec() {
+        use iceberg::spec::{PartitionSpec, PrimitiveType, Transform};
+
+        let table_schema = make_iceberg_test_schema(PrimitiveType::TimestampNs, true);
+        let multi_spec = PartitionSpec::builder(table_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("service_name", "service_name", Transform::Identity)
+            .unwrap()
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            Field::new("service_name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_717_891_200_000_000_000,
+                    1_717_891_200_000_000_000,
+                ])),
+                Arc::new(StringArray::from(vec!["svc-a", "svc-b"])),
+            ],
+        )
+        .unwrap();
+
+        let res = partition_batch_for_table(&batch, table_schema, &multi_spec).unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(
+            res[0].partition_path,
+            "service_name=svc-a/timestamp_hour=2024-06-09-00"
+        );
+        assert_eq!(
+            res[1].partition_path,
+            "service_name=svc-b/timestamp_hour=2024-06-09-00"
+        );
+    }
+
+    #[test]
+    fn test_partition_batch_for_table_missing_source_column_returns_internal_error() {
+        use iceberg::spec::{PartitionSpec, PrimitiveType, Transform};
+
+        let table_schema = make_iceberg_test_schema(PrimitiveType::TimestampNs, true);
+        let spec = PartitionSpec::builder(table_schema.clone())
+            .with_spec_id(0)
+            .add_partition_field("timestamp", "timestamp_hour", Transform::Hour)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new(
+            "service_name",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(StringArray::from(vec!["svc-a"]))],
+        )
+        .unwrap();
+
+        let err = partition_batch_for_table(&batch, table_schema, &spec).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Internal(_)),
+            "Expected PipelineError::Internal for missing source column, got: {err:?}"
         );
     }
 }
