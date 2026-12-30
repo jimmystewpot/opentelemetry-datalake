@@ -1615,6 +1615,10 @@ mod tests {
             .merge(Toml::string(toml_str))
             .extract()
             .expect("Iceberg config should deserialize");
+        assert_eq!(
+            config.iceberg.as_ref().unwrap().catalog_name,
+            "test_catalog"
+        );
 
         let err = validate_config(&config)
             .expect_err("Duplicate table identifiers should fail validation");
@@ -2008,6 +2012,10 @@ mod tests {
             .merge(Toml::string(toml_str))
             .extract()
             .expect("Config should deserialize");
+        assert_eq!(
+            config.iceberg.as_ref().unwrap().catalog_name,
+            "test_catalog"
+        );
 
         assert!(
             validate_config(&config).is_ok(),

@@ -47,6 +47,7 @@ Configures the Apache Iceberg sink. This sink converts OTLP data into Apache Arr
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `catalog_name` | String | `"datalake"` | Logical catalog name passed to the Iceberg catalog loader. |
 | `catalog_type` | String | `"Rest"` | Type of Iceberg catalog. Options: `Rest`, `Glue`, `S3Tables`. |
 | `catalog_uri` | String | (Required) | URI for the Iceberg catalog. |
 | `warehouse` | String | (Required) | Base location for the Iceberg warehouse (e.g., `s3://bucket/path/`). |
@@ -55,7 +56,7 @@ Configures the Apache Iceberg sink. This sink converts OTLP data into Apache Arr
 | `traces_table_identifier` | String | `null` | Table for traces. If null, `table_identifier` is used. |
 | `metrics_table_identifier` | String | `null` | Table for metrics. If null, `table_identifier` is used. |
 | `schema_mode` | String | `"fixed"` | How to handle schema validation. Options: `fixed`, `auto`, `catalog`. |
-| `partition_granularity`| String | `"hourly"` | Time-based partitioning. Options: `hourly`, `daily`. |
+| `partition_granularity`| String | `"hourly"` | Time-based partitioning for `dry_run` simulation (`hourly`, `daily`). Live Iceberg tables follow the table's catalog `PartitionSpec`. |
 | `log_dropped_fields` | Boolean | `true` | Whether to log warnings when fields are dropped due to schema mismatch. |
 | `buffer` | Map | `null` | Unified [`SinkBuffer`](buffer.md) configuration (`mode`, `max_buffer_bytes`, `max_batch_size_bytes`, `max_batch_interval_sec`, `max_batch_records`, `overflow_policy`, `max_attempts`, `dead_letter_path`, etc.). |
 | `batching` | Map | `null` | Deprecated legacy commit-batching alias for `[iceberg.buffer]`. Cannot be combined with `[iceberg.buffer]`. |
@@ -291,6 +292,7 @@ otlp_endpoint = "http://jaeger:4317"
 service_name = "otel-datalake-prod"
 
 [iceberg]
+catalog_name = "datalake"
 catalog_type = "Rest"
 catalog_uri = "http://iceberg-catalog:8181"
 warehouse = "s3://telemetry-warehouse/"

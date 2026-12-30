@@ -278,6 +278,7 @@ pub fn classify_iceberg_error(err: &PipelineError) -> FailureClass {
 
 /// Configuration for commit batching.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchingConfig {
     #[serde(default = "default_max_batch_size_bytes")]
     pub max_batch_size_bytes: usize,
@@ -307,7 +308,11 @@ const fn default_max_batch_interval_sec() -> u64 {
 
 /// Configuration for the Apache Iceberg storage sink.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct IcebergSinkConfig {
+    /// Logical catalog name passed to the Iceberg catalog loader (default: `"datalake"`).
+    #[serde(default = "default_catalog_name")]
+    pub catalog_name: String,
     pub catalog_type: CatalogType,
     pub catalog_uri: String,
     pub warehouse: String,
@@ -344,6 +349,7 @@ pub struct IcebergSinkConfig {
 impl Default for IcebergSinkConfig {
     fn default() -> Self {
         Self {
+            catalog_name: default_catalog_name(),
             catalog_type: CatalogType::Rest,
             catalog_uri: String::new(),
             warehouse: String::new(),
@@ -386,6 +392,10 @@ impl IcebergSinkConfig {
         }
         Ok(resolved)
     }
+}
+
+fn default_catalog_name() -> String {
+    "datalake".to_string()
 }
 
 const fn default_schema_mode() -> SchemaMode {
@@ -1043,7 +1053,7 @@ impl Sink for IcebergSink {
                     };
                     let cat = RestCatalogBuilder::default()
                         .with_storage_factory(Arc::new(storage_factory))
-                        .load(&self.config.table_identifier, props)
+                        .load(&self.config.catalog_name, props)
                         .await
                         .map_err(|e| PipelineError::Storage(Box::new(e)))?;
                     Some(Arc::new(cat) as Arc<dyn Catalog>)
@@ -1056,7 +1066,7 @@ impl Sink for IcebergSink {
                         props.insert(k.clone(), v.clone());
                     }
                     let cat = GlueCatalogBuilder::default()
-                        .load(&self.config.table_identifier, props)
+                        .load(&self.config.catalog_name, props)
                         .await
                         .map_err(|e| PipelineError::Storage(Box::new(e)))?;
                     Some(Arc::new(cat) as Arc<dyn Catalog>)
@@ -1068,7 +1078,7 @@ impl Sink for IcebergSink {
                         props.insert(k.clone(), v.clone());
                     }
                     let cat = S3TablesCatalogBuilder::default()
-                        .load(&self.config.table_identifier, props)
+                        .load(&self.config.catalog_name, props)
                         .await
                         .map_err(|e| PipelineError::Storage(Box::new(e)))?;
                     Some(Arc::new(cat) as Arc<dyn Catalog>)
@@ -2717,5 +2727,55 @@ mod tests {
             first_seq: 3,
             last_seq: 4,
         }));
+    }
+
+    #[test]
+    fn test_iceberg_config_catalog_name_default_and_override() {
+        assert_eq!(IcebergSinkConfig::default().catalog_name, "datalake");
+
+        let minimal_json = r#"{
+            "catalog_type": "Rest",
+            "catalog_uri": "http://localhost:8181",
+            "warehouse": "s3://warehouse",
+            "table_identifier": "db.telemetry"
+        }"#;
+        let cfg: IcebergSinkConfig =
+            serde_json::from_str(minimal_json).expect("minimal IcebergSinkConfig should parse");
+        assert_eq!(cfg.catalog_name, "datalake");
+
+        let custom_json = r#"{
+            "catalog_name": "analytics",
+            "catalog_type": "Rest",
+            "catalog_uri": "http://localhost:8181",
+            "warehouse": "s3://warehouse",
+            "table_identifier": "db.telemetry"
+        }"#;
+        let custom_cfg: IcebergSinkConfig =
+            serde_json::from_str(custom_json).expect("custom catalog_name should parse");
+        assert_eq!(custom_cfg.catalog_name, "analytics");
+    }
+
+    #[test]
+    fn test_iceberg_config_denies_unknown_fields() {
+        let unknown_iceberg = r#"{
+            "catalog_type": "Rest",
+            "catalog_uri": "http://localhost:8181",
+            "warehouse": "s3://warehouse",
+            "table_identifier": "db.telemetry",
+            "unknown_setting": true
+        }"#;
+        assert!(
+            serde_json::from_str::<IcebergSinkConfig>(unknown_iceberg).is_err(),
+            "Unknown field on IcebergSinkConfig must be rejected"
+        );
+
+        let unknown_batching = r#"{
+            "max_batch_size_bytes": 1024,
+            "unknown_batch_field": 1
+        }"#;
+        assert!(
+            serde_json::from_str::<BatchingConfig>(unknown_batching).is_err(),
+            "Unknown field on BatchingConfig must be rejected"
+        );
     }
 }
