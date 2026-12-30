@@ -97,11 +97,13 @@ pub enum PartitionGranularity {
 
 ### 5.1 Partitioning Constraints
 
-* The default partition granularity for all telemetry types **SHALL** be `hourly`.
-* The user **MAY** redefine this configuration parameter to `daily` using the explicit configuration enumeration. No other granularities (e.g., minute-level or monthly) are valid options.
-* Virtual paths for partition layouts **MUST** follow standardized ISO-8601 temporal directories derived strictly from the primary timestamp of the telemetry event:
-* Hourly Format: `year=YYYY/month=MM/day=DD/hour=HH/`
-* Daily Format: `year=YYYY/month=MM/day=DD/`
+* For live Apache Iceberg tables, `IcebergSink` derives partition keys and data file paths directly from the table's catalog `PartitionSpec` (`default_partition_spec()`), populating both the physical file path and the Iceberg manifest `DataFile.partition` metadata (unpartitioned tables write directly under `{table_location}/data/`).
+* In `dry_run` simulation mode (without a live catalog), partitioning uses `partition_granularity`:
+  * The default partition granularity for all telemetry types **SHALL** be `hourly`.
+  * The user **MAY** redefine this configuration parameter to `daily` using the explicit configuration enumeration. No other granularities (e.g., minute-level or monthly) are valid options.
+  * Virtual paths for `dry_run` partition layouts **MUST** follow standardized ISO-8601 temporal directories derived strictly from the primary timestamp of the telemetry event:
+    * Hourly Format: `year=YYYY/month=MM/day=DD/hour=HH/`
+    * Daily Format: `year=YYYY/month=MM/day=DD/`
 
 
 
