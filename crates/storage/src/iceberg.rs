@@ -2210,16 +2210,23 @@ mod tests {
             self.inner.register_table(table, metadata_location).await
         }
 
+        async fn unregister_table(
+            &self,
+            table: &iceberg::TableIdent,
+        ) -> iceberg::Result<iceberg::table::Table> {
+            self.inner.unregister_table(table).await
+        }
+
         async fn update_table(
             &self,
             commit: iceberg::TableCommit,
-        ) -> iceberg::Result<iceberg::table::Table> {
+        ) -> iceberg::Result<iceberg::UpdateTableResult> {
             let call_idx = self
                 .update_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call_idx == 0 && self.fail_first_update_before_commit {
                 return Err(iceberg::Error::new(
-                    iceberg::ErrorKind::CatalogCommitConflicts,
+                    iceberg::ErrorKind::Commit(iceberg::CommitErrorKind::Conflict),
                     "simulated transient catalog commit conflict",
                 ));
             }
